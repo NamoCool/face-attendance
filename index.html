@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>สแกนหน้าเข้างาน</title>
+<style>
+  body { font-family: sans-serif; text-align: center; margin: 16px; }
+  #wrap { position: relative; display: inline-block; max-width: 100%; }
+  video { display: block; max-width: 100%; }
+  canvas { position: absolute; top: 0; left: 0; }
+</style>
+</head>
+<body>
+  <h1>สแกนหน้าเข้างาน</h1>
+  <p id="status">กำลังโหลด...</p>
+  <div id="wrap">
+    <video id="video" autoplay muted playsinline></video>
+    <canvas id="overlay"></canvas>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js"></script>
+  <script>
+    const video = document.getElementById('video');
+    const canvas = document.getElementById('overlay');
+    const statusEl = document.getElementById('status');
+    const MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
+
+    async function detect() {
+      const faces = await faceapi.detectAllFaces(video, new faceapi.TinyFaceDetectorOptions());
+      const size = { width: video.clientWidth, height: video.clientHeight };
+      faceapi.matchDimensions(canvas, size);
+      faceapi.draw.drawDetections(canvas, faceapi.resizeResults(faces, size));
+      statusEl.textContent = faces.length ? `เจอ ${faces.length} หน้า` : 'ยังไม่เจอหน้า';
+      setTimeout(detect, 200);
+    }
+
+    async function start() {
+      try {
+        await faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_URL);
+        video.srcObject = await navigator.mediaDevices.getUserMedia({ video: true });
+        await video.play();
+        detect();
+      } catch (err) {
+        statusEl.textContent = 'เปิดไม่สำเร็จ: ' + err.message;
+      }
+    }
+
+    start();
+  </script>
+</body>
+</html>
