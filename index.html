@@ -27,6 +27,7 @@
 
   <div id="app" hidden>
     <p><span id="who"></span> <button id="logout">ออกจากระบบ</button></p>
+    <div id="kiosk" hidden>
     <p id="status">กำลังโหลด...</p>
     <div id="wrap">
       <video id="video" autoplay muted playsinline></video>
@@ -36,13 +37,14 @@
       <button id="in" class="big" disabled>เข้างาน</button>
       <button id="out" class="big" disabled>ออกงาน</button>
     </div>
-    <p id="message"></p>
     <details>
       <summary>ลงทะเบียนหน้าใหม่</summary>
       <input id="name" placeholder="ชื่อ" maxlength="60">
       <button id="register" disabled>ลงทะเบียนหน้า</button><br>
       <label><input type="checkbox" id="consent"> เจ้าของใบหน้ายินยอมให้เก็บข้อมูล</label>
     </details>
+    </div>
+    <p id="message"></p>
 
     <section id="report" hidden>
       <h2>รายงาน</h2>
@@ -58,11 +60,13 @@
           <tbody id="rows"></tbody>
         </table>
       </details>
-      <h2>หน้าที่ลงทะเบียน</h2>
-      <table>
-        <thead><tr><th>ชื่อ</th><th>เครื่อง</th><th></th></tr></thead>
-        <tbody id="faceRows"></tbody>
-      </table>
+      <details>
+        <summary>หน้าที่ลงทะเบียน</summary>
+        <table>
+          <thead><tr><th>ชื่อ</th><th>เครื่อง</th><th></th></tr></thead>
+          <tbody id="faceRows"></tbody>
+        </table>
+      </details>
     </section>
   </div>
 
@@ -108,6 +112,8 @@
     let dayLogs = [];
     let people = [];
     let ready = false;
+    let cameraRun = 0;
+    let models = null;
     let busy = false;
     let stopFaces = null;
     let stopLogs = null;
@@ -130,38 +136,52 @@
       return faceapi.detectAllFaces(video, options).withFaceLandmarks().withFaceDescriptors();
     }
 
-    async function detect() {
+    async function detect(run) {
+      if (run !== cameraRun) return;
       try {
-        if (auth.currentUser) {
-          const faces = await scan();
-          const size = { width: video.clientWidth, height: video.clientHeight };
-          faceapi.matchDimensions(canvas, size);
-          for (const f of faceapi.resizeResults(faces, size)) {
-            const label = findPerson(f.descriptor)?.name ?? 'ไม่รู้จัก';
-            new faceapi.draw.DrawBox(f.detection.box, { label }).draw(canvas);
-          }
-          $('status').textContent = faces.length ? `เจอ ${faces.length} หน้า` : 'ยังไม่เจอหน้า';
+        const faces = await scan();
+        if (run !== cameraRun) return;
+        const size = { width: video.clientWidth, height: video.clientHeight };
+        faceapi.matchDimensions(canvas, size);
+        for (const f of faceapi.resizeResults(faces, size)) {
+          const label = findPerson(f.descriptor)?.name ?? 'ไม่รู้จัก';
+          new faceapi.draw.DrawBox(f.detection.box, { label }).draw(canvas);
         }
+        $('status').textContent = faces.length ? `เจอ ${faces.length} หน้า` : 'ยังไม่เจอหน้า';
       } catch (err) {
         $('status').textContent = 'สแกนไม่สำเร็จ: ' + err.message;
       }
-      setTimeout(detect, 300);
+      setTimeout(() => detect(run), 300);
+    }
+
+    function stopCamera() {
+      cameraRun++;
+      ready = false;
+      video.srcObject?.getTracks().forEach(t => t.stop());
+      video.srcObject = null;
+      canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
+      $('status').textContent = 'กำลังโหลด...';
     }
 
     async function startCamera() {
+      const run = ++cameraRun;
       try {
-        await Promise.all([
+        models ??= Promise.all([
           faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_URL),
           faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URL),
           faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_URL)
-        ]);
-        video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' } });
+        ]).catch(err => { models = null; throw err; });
+        await models;
+        if (run !== cameraRun) return;
+        const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' } });
+        if (run !== cameraRun) { stream.getTracks().forEach(t => t.stop()); return; }
+        video.srcObject = stream;
         await video.play();
         ready = true;
         setButtons();
-        detect();
+        detect(run);
       } catch (err) {
-        $('status').textContent = 'เปิดไม่สำเร็จ: ' + err.message;
+        if (run === cameraRun) $('status').textContent = 'เปิดไม่สำเร็จ: ' + err.message;
       }
     }
 
@@ -306,6 +326,7 @@
     onAuthStateChanged(auth, user => {
       stopFaces?.();
       stopLogs?.();
+      stopCamera();
       people = [];
       dayLogs = [];
       $('summary').replaceChildren();
@@ -319,6 +340,8 @@
       const isMain = user.uid === MAIN_UID;
       $('who').textContent = 'บัญชี: ' + (BRANCHES[user.uid] ?? user.email);
       $('report').hidden = !isMain;
+      $('kiosk').hidden = isMain;
+      if (!isMain) startCamera();
       stopFaces = onSnapshot(collection(db, 'faces'), snap => {
         people = snap.docs.map(d => ({ id: d.id, ...d.data() }));
         if (isMain) {
@@ -332,8 +355,6 @@
         loadReport();
       }
     });
-
-    startCamera();
   </script>
 </body>
 </html>
