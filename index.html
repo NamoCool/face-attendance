@@ -9,51 +9,109 @@
   #wrap { position: relative; display: inline-block; max-width: 100%; }
   video { display: block; max-width: 100%; }
   canvas { position: absolute; top: 0; left: 0; }
-  input[type=text], button { font-size: 16px; padding: 8px; margin: 4px; }
+  input, button { font-size: 16px; padding: 8px; margin: 4px; }
+  .big { font-size: 20px; padding: 14px 24px; }
+  table { margin: 8px auto; border-collapse: collapse; }
+  td, th { border: 1px solid #ccc; padding: 6px 10px; }
 </style>
 </head>
 <body>
   <h1>สแกนหน้าเข้างาน</h1>
-  <p id="status">กำลังโหลด...</p>
-  <div>
-    <input type="text" id="name" placeholder="ชื่อ">
-    <button id="register" disabled>ลงทะเบียนหน้า</button><br>
-    <label><input type="checkbox" id="consent"> เจ้าของใบหน้ายินยอมให้เก็บข้อมูล</label>
+
+  <form id="login">
+    <input id="user" placeholder="ชื่อบัญชี" autocapitalize="none" autocomplete="username" required><br>
+    <input id="pass" type="password" placeholder="รหัสผ่าน" autocomplete="current-password" required><br>
+    <button>เข้าสู่ระบบ</button>
+  </form>
+
+  <div id="app" hidden>
+    <p><span id="who"></span> <button id="logout">ออกจากระบบ</button></p>
+    <p id="status">กำลังโหลด...</p>
+    <div id="wrap">
+      <video id="video" autoplay muted playsinline></video>
+      <canvas id="overlay"></canvas>
+    </div>
+    <div>
+      <button id="in" class="big" disabled>เข้างาน</button>
+      <button id="out" class="big" disabled>ออกงาน</button>
+    </div>
     <p id="message"></p>
-  </div>
-  <div id="wrap">
-    <video id="video" autoplay muted playsinline></video>
-    <canvas id="overlay"></canvas>
+    <details>
+      <summary>ลงทะเบียนหน้าใหม่</summary>
+      <input id="name" placeholder="ชื่อ" maxlength="60">
+      <button id="register" disabled>ลงทะเบียนหน้า</button><br>
+      <label><input type="checkbox" id="consent"> เจ้าของใบหน้ายินยอมให้เก็บข้อมูล</label>
+    </details>
+
+    <section id="report" hidden>
+      <h2>รายงาน</h2>
+      <input type="date" id="day">
+      <table>
+        <thead><tr><th>เวลา</th><th>ชื่อ</th><th>ประเภท</th><th>เครื่อง</th><th></th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+      <h2>หน้าที่ลงทะเบียน</h2>
+      <table>
+        <thead><tr><th>ชื่อ</th><th>เครื่อง</th><th></th></tr></thead>
+        <tbody id="faceRows"></tbody>
+      </table>
+    </section>
   </div>
 
   <script src="https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js"></script>
-  <script>
-    const video = document.getElementById('video');
-    const canvas = document.getElementById('overlay');
-    const statusEl = document.getElementById('status');
+  <script type="module">
+    import { initializeApp } from 'https://www.gstatic.com/firebasejs/13.5.1/firebase-app.js';
+    import { getAuth, signInWithEmailAndPassword, onAuthStateChanged, signOut }
+      from 'https://www.gstatic.com/firebasejs/13.5.1/firebase-auth.js';
+    import { getFirestore, collection, doc, addDoc, getDoc, deleteDoc, onSnapshot, query, where, orderBy, serverTimestamp }
+      from 'https://www.gstatic.com/firebasejs/13.5.1/firebase-firestore.js';
+
+    const app = initializeApp({
+      apiKey: 'AIzaSyBX6kIGPeqNBERHXnqmm5xIu8gV2y5RxyQ',
+      authDomain: 'face-attendance-31f49.firebaseapp.com',
+      projectId: 'face-attendance-31f49',
+      appId: '1:19527905234:web:a51696371aa95f518e620b'
+    });
+    const auth = getAuth(app);
+    const db = getFirestore(app);
+
+    const MAIN_UID = 'INf85quGiZY0IQzomVeVtvjDhpD2';
+    const BRANCHES = {
+      [MAIN_UID]: 'main',
+      yrIMT9GMUigaSy0v4lE2ct3bzr53: 'pph',
+      '7yXyMQU8kHNMvzMDoqeTyfbpL4l2': 'pps',
+      SZD8GmvACEXjSohjkm0uriGGY5g1: 'ppw',
+      XZQT2gJvFgWmQ1tsrdiwMQMyjJ83: 'rss'
+    };
+
+    const $ = id => document.getElementById(id);
+    const video = $('video');
+    const canvas = $('overlay');
     const MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
-
-    const nameInput = document.getElementById('name');
-    const consent = document.getElementById('consent');
-    const button = document.getElementById('register');
-    const messageEl = document.getElementById('message');
-    const KEY = 'faces';
     const options = new faceapi.TinyFaceDetectorOptions();
+    const timeFormat = new Intl.DateTimeFormat('th-TH', {
+      timeZone: 'Asia/Bangkok', hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+    });
+    const bangkokDay = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Bangkok' }).format(new Date());
 
-    function loadPeople() {
-      try { return JSON.parse(localStorage.getItem(KEY)) || []; }
-      catch { return []; }
+    let people = [];
+    let ready = false;
+    let busy = false;
+    let stopFaces = null;
+    let stopLogs = null;
+
+    function setButtons() {
+      for (const id of ['in', 'out', 'register']) $(id).disabled = !ready || busy || !auth.currentUser;
     }
 
-    let people = loadPeople();
-
-    function findName(descriptor) {
-      let best = { name: 'ไม่รู้จัก', distance: 0.5 };
+    function findPerson(descriptor) {
+      let best = null;
+      let distance = 0.5;
       for (const p of people) {
-        const distance = faceapi.euclideanDistance(descriptor, p.descriptor);
-        if (distance < best.distance) best = { name: p.name, distance };
+        const d = faceapi.euclideanDistance(descriptor, p.descriptor);
+        if (d < distance) { best = p; distance = d; }
       }
-      return best.name;
+      return best;
     }
 
     function scan() {
@@ -62,44 +120,23 @@
 
     async function detect() {
       try {
-        const faces = await scan();
-        const size = { width: video.clientWidth, height: video.clientHeight };
-        faceapi.matchDimensions(canvas, size);
-        for (const f of faceapi.resizeResults(faces, size)) {
-          new faceapi.draw.DrawBox(f.detection.box, { label: findName(f.descriptor) }).draw(canvas);
+        if (auth.currentUser) {
+          const faces = await scan();
+          const size = { width: video.clientWidth, height: video.clientHeight };
+          faceapi.matchDimensions(canvas, size);
+          for (const f of faceapi.resizeResults(faces, size)) {
+            const label = findPerson(f.descriptor)?.name ?? 'ไม่รู้จัก';
+            new faceapi.draw.DrawBox(f.detection.box, { label }).draw(canvas);
+          }
+          $('status').textContent = faces.length ? `เจอ ${faces.length} หน้า` : 'ยังไม่เจอหน้า';
         }
-        statusEl.textContent = faces.length ? `เจอ ${faces.length} หน้า` : 'ยังไม่เจอหน้า';
       } catch (err) {
-        statusEl.textContent = 'สแกนไม่สำเร็จ: ' + err.message;
+        $('status').textContent = 'สแกนไม่สำเร็จ: ' + err.message;
       }
       setTimeout(detect, 300);
     }
 
-    button.addEventListener('click', async () => {
-      const name = nameInput.value.trim();
-      if (!name) { messageEl.textContent = 'พิมพ์ชื่อก่อน'; return; }
-      if (!consent.checked) { messageEl.textContent = 'ต้องได้รับความยินยอมก่อน'; return; }
-      button.disabled = true;
-      try {
-        const faces = await scan();
-        if (faces.length !== 1) {
-          messageEl.textContent = 'ต้องมีหน้าเดียวในกล้อง';
-          return;
-        }
-        const next = [...people, { name, descriptor: Array.from(faces[0].descriptor) }];
-        localStorage.setItem(KEY, JSON.stringify(next));
-        people = next;
-        messageEl.textContent = `ลงทะเบียน ${name} แล้ว`;
-        nameInput.value = '';
-        consent.checked = false;
-      } catch (err) {
-        messageEl.textContent = 'ลงทะเบียนไม่สำเร็จ: ' + err.message;
-      } finally {
-        button.disabled = false;
-      }
-    });
-
-    async function start() {
+    async function startCamera() {
       try {
         await Promise.all([
           faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_URL),
@@ -108,14 +145,140 @@
         ]);
         video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' } });
         await video.play();
-        button.disabled = false;
+        ready = true;
+        setButtons();
         detect();
       } catch (err) {
-        statusEl.textContent = 'เปิดไม่สำเร็จ: ' + err.message;
+        $('status').textContent = 'เปิดไม่สำเร็จ: ' + err.message;
       }
     }
 
-    start();
+    // ใช้กล้องถ่ายหนึ่งครั้ง ต้องมีหน้าเดียว แล้วทำงานต่อ
+    async function withOneFace(work) {
+      busy = true;
+      setButtons();
+      try {
+        const faces = await scan();
+        if (faces.length !== 1) $('message').textContent = 'ต้องมีหน้าเดียวในกล้อง';
+        else await work(faces[0].descriptor);
+      } catch (err) {
+        $('message').textContent = 'ไม่สำเร็จ: ' + err.message;
+      } finally {
+        busy = false;
+        setButtons();
+      }
+    }
+
+    function clock(type) {
+      withOneFace(async descriptor => {
+        const person = findPerson(descriptor);
+        if (!person) { $('message').textContent = 'ไม่รู้จักใบหน้านี้ ลงทะเบียนก่อน'; return; }
+        $('message').textContent = 'กำลังบันทึก...';
+        const ref = await addDoc(collection(db, 'logs'), {
+          faceId: person.id, name: person.name, type,
+          device: auth.currentUser.uid, time: serverTimestamp()
+        });
+        const saved = (await getDoc(ref)).data();
+        const label = type === 'in' ? 'เข้างาน' : 'ออกงาน';
+        $('message').textContent = `${person.name} ${label} ${timeFormat.format(saved.time.toDate())} น.`;
+      });
+    }
+
+    $('in').onclick = () => clock('in');
+    $('out').onclick = () => clock('out');
+
+    $('register').onclick = () => {
+      const name = $('name').value.trim();
+      if (!name) { $('message').textContent = 'พิมพ์ชื่อก่อน'; return; }
+      if (!$('consent').checked) { $('message').textContent = 'ต้องได้รับความยินยอมก่อน'; return; }
+      withOneFace(async descriptor => {
+        await addDoc(collection(db, 'faces'), {
+          name, descriptor: Array.from(descriptor),
+          device: auth.currentUser.uid, createdAt: serverTimestamp()
+        });
+        $('message').textContent = `ลงทะเบียน ${name} แล้ว`;
+        $('name').value = '';
+        $('consent').checked = false;
+      });
+    };
+
+    function row(cells, path) {
+      const tr = document.createElement('tr');
+      for (const text of cells) tr.insertCell().textContent = text;
+      const button = document.createElement('button');
+      button.textContent = 'ลบ';
+      button.onclick = async () => {
+        if (!confirm(`ลบรายการของ ${path.name}?`)) return;
+        try { await deleteDoc(doc(db, path.collection, path.id)); }
+        catch (err) { $('message').textContent = 'ลบไม่สำเร็จ: ' + err.message; }
+      };
+      tr.insertCell().append(button);
+      return tr;
+    }
+
+    const showError = err => { $('message').textContent = 'โหลดข้อมูลไม่สำเร็จ: ' + err.message; };
+
+    function loadReport() {
+      stopLogs?.();
+      $('rows').replaceChildren();
+      if (!$('day').value) return;
+      const start = new Date(`${$('day').value}T00:00:00+07:00`);
+      const end = new Date(start.getTime() + 24 * 60 * 60 * 1000);
+      const q = query(collection(db, 'logs'), where('time', '>=', start), where('time', '<', end), orderBy('time'));
+      stopLogs = onSnapshot(q, snap => {
+        $('rows').replaceChildren(...snap.docs.map(d => {
+          const x = d.data({ serverTimestamps: 'estimate' });
+          return row(
+            [timeFormat.format(x.time.toDate()), x.name, x.type === 'in' ? 'เข้างาน' : 'ออกงาน', BRANCHES[x.device] ?? '?'],
+            { collection: 'logs', id: d.id, name: x.name });
+        }));
+      }, showError);
+    }
+
+    $('day').onchange = loadReport;
+
+    $('login').onsubmit = async e => {
+      e.preventDefault();
+      let email = $('user').value.trim().toLowerCase();
+      if (!email.includes('@')) email += '@face.test';
+      try {
+        await signInWithEmailAndPassword(auth, email, $('pass').value);
+        $('pass').value = '';
+      } catch {
+        alert('เข้าสู่ระบบไม่สำเร็จ ตรวจชื่อบัญชีและรหัสผ่าน');
+      }
+    };
+
+    $('logout').onclick = () => signOut(auth);
+
+    onAuthStateChanged(auth, user => {
+      stopFaces?.();
+      stopLogs?.();
+      people = [];
+      $('rows').replaceChildren();
+      $('faceRows').replaceChildren();
+      $('message').textContent = '';
+      $('login').hidden = !!user;
+      $('app').hidden = !user;
+      setButtons();
+      if (!user) return;
+      const isMain = user.uid === MAIN_UID;
+      $('who').textContent = 'บัญชี: ' + (BRANCHES[user.uid] ?? user.email);
+      $('report').hidden = !isMain;
+      stopFaces = onSnapshot(collection(db, 'faces'), snap => {
+        people = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+        if (isMain) {
+          $('faceRows').replaceChildren(...people.map(p =>
+            row([p.name, BRANCHES[p.device] ?? '?'], { collection: 'faces', id: p.id, name: p.name })));
+        }
+      }, showError);
+      if (isMain) {
+        $('day').value = bangkokDay();
+        loadReport();
+      }
+    });
+
+    startCamera();
   </script>
 </body>
 </html>
