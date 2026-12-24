@@ -9,11 +9,18 @@
   #wrap { position: relative; display: inline-block; max-width: 100%; }
   video { display: block; max-width: 100%; }
   canvas { position: absolute; top: 0; left: 0; }
+  input[type=text], button { font-size: 16px; padding: 8px; margin: 4px; }
 </style>
 </head>
 <body>
   <h1>สแกนหน้าเข้างาน</h1>
   <p id="status">กำลังโหลด...</p>
+  <div>
+    <input type="text" id="name" placeholder="ชื่อ">
+    <button id="register" disabled>ลงทะเบียนหน้า</button><br>
+    <label><input type="checkbox" id="consent"> เจ้าของใบหน้ายินยอมให้เก็บข้อมูล</label>
+    <p id="message"></p>
+  </div>
   <div id="wrap">
     <video id="video" autoplay muted playsinline></video>
     <canvas id="overlay"></canvas>
@@ -26,20 +33,82 @@
     const statusEl = document.getElementById('status');
     const MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 
-    async function detect() {
-      const faces = await faceapi.detectAllFaces(video, new faceapi.TinyFaceDetectorOptions());
-      const size = { width: video.clientWidth, height: video.clientHeight };
-      faceapi.matchDimensions(canvas, size);
-      faceapi.draw.drawDetections(canvas, faceapi.resizeResults(faces, size));
-      statusEl.textContent = faces.length ? `เจอ ${faces.length} หน้า` : 'ยังไม่เจอหน้า';
-      setTimeout(detect, 200);
+    const nameInput = document.getElementById('name');
+    const consent = document.getElementById('consent');
+    const button = document.getElementById('register');
+    const messageEl = document.getElementById('message');
+    const KEY = 'faces';
+    const options = new faceapi.TinyFaceDetectorOptions();
+
+    function loadPeople() {
+      try { return JSON.parse(localStorage.getItem(KEY)) || []; }
+      catch { return []; }
     }
+
+    let people = loadPeople();
+
+    function findName(descriptor) {
+      let best = { name: 'ไม่รู้จัก', distance: 0.5 };
+      for (const p of people) {
+        const distance = faceapi.euclideanDistance(descriptor, p.descriptor);
+        if (distance < best.distance) best = { name: p.name, distance };
+      }
+      return best.name;
+    }
+
+    function scan() {
+      return faceapi.detectAllFaces(video, options).withFaceLandmarks().withFaceDescriptors();
+    }
+
+    async function detect() {
+      try {
+        const faces = await scan();
+        const size = { width: video.clientWidth, height: video.clientHeight };
+        faceapi.matchDimensions(canvas, size);
+        for (const f of faceapi.resizeResults(faces, size)) {
+          new faceapi.draw.DrawBox(f.detection.box, { label: findName(f.descriptor) }).draw(canvas);
+        }
+        statusEl.textContent = faces.length ? `เจอ ${faces.length} หน้า` : 'ยังไม่เจอหน้า';
+      } catch (err) {
+        statusEl.textContent = 'สแกนไม่สำเร็จ: ' + err.message;
+      }
+      setTimeout(detect, 300);
+    }
+
+    button.addEventListener('click', async () => {
+      const name = nameInput.value.trim();
+      if (!name) { messageEl.textContent = 'พิมพ์ชื่อก่อน'; return; }
+      if (!consent.checked) { messageEl.textContent = 'ต้องได้รับความยินยอมก่อน'; return; }
+      button.disabled = true;
+      try {
+        const faces = await scan();
+        if (faces.length !== 1) {
+          messageEl.textContent = 'ต้องมีหน้าเดียวในกล้อง';
+          return;
+        }
+        const next = [...people, { name, descriptor: Array.from(faces[0].descriptor) }];
+        localStorage.setItem(KEY, JSON.stringify(next));
+        people = next;
+        messageEl.textContent = `ลงทะเบียน ${name} แล้ว`;
+        nameInput.value = '';
+        consent.checked = false;
+      } catch (err) {
+        messageEl.textContent = 'ลงทะเบียนไม่สำเร็จ: ' + err.message;
+      } finally {
+        button.disabled = false;
+      }
+    });
 
     async function start() {
       try {
-        await faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_URL);
-        video.srcObject = await navigator.mediaDevices.getUserMedia({ video: true });
+        await Promise.all([
+          faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_URL),
+          faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URL),
+          faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_URL)
+        ]);
+        video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' } });
         await video.play();
+        button.disabled = false;
         detect();
       } catch (err) {
         statusEl.textContent = 'เปิดไม่สำเร็จ: ' + err.message;
