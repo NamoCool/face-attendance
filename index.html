@@ -13,6 +13,7 @@
   .big { font-size: 20px; padding: 14px 24px; }
   table { margin: 8px auto; border-collapse: collapse; }
   td, th { border: 1px solid #ccc; padding: 6px 10px; }
+  .warn { color: #c00; font-weight: bold; }
 </style>
 </head>
 <body>
@@ -47,9 +48,16 @@
       <h2>รายงาน</h2>
       <input type="date" id="day">
       <table>
-        <thead><tr><th>เวลา</th><th>ชื่อ</th><th>ประเภท</th><th>เครื่อง</th><th></th></tr></thead>
-        <tbody id="rows"></tbody>
+        <thead><tr><th>ลำดับ</th><th>ชื่อ</th><th>เข้า</th><th>ออก</th></tr></thead>
+        <tbody id="summary"></tbody>
       </table>
+      <details>
+        <summary>รายการสแกนทั้งหมด</summary>
+        <table>
+          <thead><tr><th>เวลา</th><th>ชื่อ</th><th>ประเภท</th><th>เครื่อง</th><th></th></tr></thead>
+          <tbody id="rows"></tbody>
+        </table>
+      </details>
       <h2>หน้าที่ลงทะเบียน</h2>
       <table>
         <thead><tr><th>ชื่อ</th><th>เครื่อง</th><th></th></tr></thead>
@@ -94,6 +102,10 @@
     });
     const bangkokDay = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Bangkok' }).format(new Date());
 
+    const STAFF_COUNT = 11;
+    const LATE_AFTER = '09:30';
+    const EARLY_BEFORE = '18:30';
+    let dayLogs = [];
     let people = [];
     let ready = false;
     let busy = false;
@@ -218,19 +230,59 @@
 
     const showError = err => { $('message').textContent = 'โหลดข้อมูลไม่สำเร็จ: ' + err.message; };
 
+    // หนึ่งแถวต่อหนึ่งคน: เข้าครั้งแรกและออกครั้งสุดท้ายของวัน
+    function renderSummary() {
+      const names = [...new Set([...people.map(p => p.name), ...dayLogs.map(x => x.name)])]
+        .sort((a, b) => a.localeCompare(b, 'th'));
+      const count = Math.max(STAFF_COUNT, names.length);
+      const rows = [];
+      for (let i = 0; i < count; i++) {
+        const name = names[i];
+        const mine = dayLogs.filter(x => x.name === name);
+        const first = mine.find(x => x.type === 'in');
+        const last = mine.findLast(x => x.type === 'out');
+        const tr = document.createElement('tr');
+        tr.insertCell().textContent = i + 1;
+        tr.insertCell().textContent = name ?? 'ยังไม่ลงทะเบียน';
+        addTime(tr, first, t => t > LATE_AFTER, 'สาย');
+        addTime(tr, last, t => t < EARLY_BEFORE, 'ออกก่อน');
+        rows.push(tr);
+      }
+      $('summary').replaceChildren(...rows);
+    }
+
+    function addTime(tr, log, isWarn, label) {
+      const cell = tr.insertCell();
+      if (!log) { cell.textContent = '-'; return; }
+      const time = timeFormat.format(log.time);
+      cell.textContent = time;
+      if (isWarn(time)) {
+        const tag = document.createElement('span');
+        tag.className = 'warn';
+        tag.textContent = ' ' + label;
+        cell.append(tag);
+      }
+    }
+
     function loadReport() {
+      dayLogs = [];
       stopLogs?.();
       $('rows').replaceChildren();
+      renderSummary();
       if (!$('day').value) return;
       const start = new Date(`${$('day').value}T00:00:00+07:00`);
       const end = new Date(start.getTime() + 24 * 60 * 60 * 1000);
       const q = query(collection(db, 'logs'), where('time', '>=', start), where('time', '<', end), orderBy('time'));
       stopLogs = onSnapshot(q, snap => {
-        $('rows').replaceChildren(...snap.docs.map(d => {
+        dayLogs = snap.docs.map(d => {
           const x = d.data({ serverTimestamps: 'estimate' });
+          return { ...x, id: d.id, time: x.time.toDate() };
+        });
+        renderSummary();
+        $('rows').replaceChildren(...dayLogs.map(x => {
           return row(
-            [timeFormat.format(x.time.toDate()), x.name, x.type === 'in' ? 'เข้างาน' : 'ออกงาน', BRANCHES[x.device] ?? '?'],
-            { collection: 'logs', id: d.id, name: x.name });
+            [timeFormat.format(x.time), x.name, x.type === 'in' ? 'เข้างาน' : 'ออกงาน', BRANCHES[x.device] ?? '?'],
+            { collection: 'logs', id: x.id, name: x.name });
         }));
       }, showError);
     }
@@ -255,6 +307,8 @@
       stopFaces?.();
       stopLogs?.();
       people = [];
+      dayLogs = [];
+      $('summary').replaceChildren();
       $('rows').replaceChildren();
       $('faceRows').replaceChildren();
       $('message').textContent = '';
@@ -268,6 +322,7 @@
       stopFaces = onSnapshot(collection(db, 'faces'), snap => {
         people = snap.docs.map(d => ({ id: d.id, ...d.data() }));
         if (isMain) {
+          renderSummary();
           $('faceRows').replaceChildren(...people.map(p =>
             row([p.name, BRANCHES[p.device] ?? '?'], { collection: 'faces', id: p.id, name: p.name })));
         }
