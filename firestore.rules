@@ -2,7 +2,7 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
     function isMain() {
-      return request.auth != null && request.auth.uid == 'INf85quGiZY0IQzomVeVtvjDhpD2';
+      return request.auth != null && request.auth.uid == '4jSiD0aRatfpdlpFEffoZ7XCGxL2';
     }
     function isMember() {
       return isMain() || (request.auth != null && request.auth.uid in [
