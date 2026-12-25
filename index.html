@@ -47,6 +47,10 @@
     <p id="message"></p>
 
     <section id="report" hidden>
+      <h2>ดาวน์โหลด Excel</h2>
+      <div>ตั้งแต่ <input type="date" id="from"></div>
+      <div>ถึง <input type="date" id="to"></div>
+      <button id="export" class="big">ดาวน์โหลด Excel</button>
       <h2>รายงาน</h2>
       <input type="date" id="day">
       <table>
@@ -71,11 +75,12 @@
   </div>
 
   <script src="https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js"></script>
   <script type="module">
     import { initializeApp } from 'https://www.gstatic.com/firebasejs/13.5.1/firebase-app.js';
     import { getAuth, signInWithEmailAndPassword, onAuthStateChanged, signOut }
       from 'https://www.gstatic.com/firebasejs/13.5.1/firebase-auth.js';
-    import { getFirestore, collection, doc, addDoc, getDoc, deleteDoc, onSnapshot, query, where, orderBy, serverTimestamp }
+    import { getFirestore, collection, doc, addDoc, getDoc, getDocs, deleteDoc, onSnapshot, query, where, orderBy, serverTimestamp }
       from 'https://www.gstatic.com/firebasejs/13.5.1/firebase-firestore.js';
 
     const app = initializeApp({
@@ -309,6 +314,112 @@
 
     $('day').onchange = loadReport;
 
+    const ROUND_DAYS = 31;
+    const addDays = (day, n) => new Date(Date.parse(`${day}T00:00:00Z`) + n * 86400000).toISOString().slice(0, 10);
+    const dayOf = date => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Bangkok' }).format(date);
+    const shortDay = day => `${day.slice(8)}/${day.slice(5, 7)}`;
+
+    function buildWorkbook(days, names, logs) {
+      const book = new ExcelJS.Workbook();
+      const summary = book.addWorksheet('สรุป', { views: [{ state: 'frozen', xSplit: 2, ySplit: 1 }] });
+      const detail = book.addWorksheet('รายวัน', { views: [{ state: 'frozen', ySplit: 1 }] });
+      summary.addRow(['ชื่อ', '', ...days.map(shortDay), 'มา (วัน)', 'สาย (วัน)', 'ออกก่อน (วัน)']);
+      detail.addRow(['วันที่', 'ชื่อ', 'เข้า', 'ออก', 'หมายเหตุ']);
+      const red = { color: { argb: 'FFCC0000' }, bold: true };
+      const records = [];
+
+      for (const name of names) {
+        const ins = [name, 'เข้า'];
+        const outs = [name, 'ออก'];
+        const redIn = [];
+        const redOut = [];
+        let present = 0, late = 0, early = 0;
+        days.forEach((day, i) => {
+          const mine = logs.filter(x => x.name === name && dayOf(x.time) === day);
+          if (!mine.length) { ins.push(''); outs.push(''); return; }
+          const first = mine.find(x => x.type === 'in');
+          const last = mine.findLast(x => x.type === 'out');
+          const timeIn = first ? timeFormat.format(first.time) : '-';
+          const timeOut = last ? timeFormat.format(last.time) : '-';
+          const isLate = !!first && timeIn > LATE_AFTER;
+          const isEarly = !!last && timeOut < EARLY_BEFORE;
+          ins.push(timeIn);
+          outs.push(timeOut);
+          present++;
+          if (isLate) { late++; redIn.push(i + 3); }
+          if (isEarly) { early++; redOut.push(i + 3); }
+          const notes = [
+            isLate && 'สาย', isEarly && 'ออกก่อน',
+            !first && 'ไม่ได้สแกนเข้า', !last && 'ไม่ได้สแกนออก'
+          ].filter(Boolean).join(', ');
+          records.push({ day, cells: [day.split('-').reverse().join('/'), name, timeIn, timeOut, notes], isLate, isEarly });
+        });
+        const inRow = summary.addRow([...ins, present, late, early]);
+        const outRow = summary.addRow(outs);
+        redIn.forEach(c => { inRow.getCell(c).font = red; });
+        redOut.forEach(c => { outRow.getCell(c).font = red; });
+        for (const c of [1, days.length + 3, days.length + 4, days.length + 5]) {
+          summary.mergeCells(inRow.number, c, outRow.number, c);
+        }
+      }
+
+      records.sort((a, b) => a.day.localeCompare(b.day));
+      for (const r of records) {
+        const row = detail.addRow(r.cells);
+        if (r.isLate) row.getCell(3).font = red;
+        if (r.isEarly) row.getCell(4).font = red;
+      }
+
+      summary.columns.forEach((c, i) => { c.width = i === 0 ? 20 : i > days.length + 1 ? 13 : 7; });
+      detail.columns.forEach((c, i) => { c.width = [13, 22, 9, 9, 32][i]; });
+      detail.autoFilter = 'A1:E1';
+      for (const sheet of [summary, detail]) {
+        sheet.getRow(1).font = { bold: true };
+        sheet.eachRow(row => row.eachCell({ includeEmpty: true }, cell => {
+          cell.alignment = { vertical: 'middle', horizontal: 'center' };
+        }));
+      }
+      return book;
+    }
+
+    $('from').onchange = () => {
+      if ($('from').value) $('to').value = addDays($('from').value, ROUND_DAYS - 1);
+    };
+
+    $('export').onclick = async () => {
+      const from = $('from').value;
+      const to = $('to').value;
+      if (!from || !to || to < from) { $('message').textContent = 'เลือกวันเริ่มและวันสิ้นสุดให้ถูกต้อง'; return; }
+      if (to > addDays(from, ROUND_DAYS - 1)) { $('message').textContent = `เลือกได้ไม่เกิน ${ROUND_DAYS} วันต่อรอบ`; return; }
+      const days = [];
+      for (let day = from; day <= to; day = addDays(day, 1)) days.push(day);
+      $('export').disabled = true;
+      $('message').textContent = 'กำลังสร้างไฟล์...';
+      try {
+        const snap = await getDocs(query(collection(db, 'logs'),
+          where('time', '>=', new Date(`${from}T00:00:00+07:00`)),
+          where('time', '<', new Date(`${addDays(to, 1)}T00:00:00+07:00`)),
+          orderBy('time')));
+        const logs = snap.docs.map(d => ({ ...d.data(), time: d.data().time.toDate() }));
+        const names = [...new Set([...people.map(p => p.name), ...logs.map(x => x.name)])]
+          .sort((a, b) => a.localeCompare(b, 'th'));
+        const data = await buildWorkbook(days, names, logs).xlsx.writeBuffer();
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(new Blob([data],
+          { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
+        link.download = `attendance_${from}_to_${to}.xlsx`;
+        document.body.append(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+        $('message').textContent = 'ดาวน์โหลดแล้ว';
+      } catch (err) {
+        $('message').textContent = 'ดาวน์โหลดไม่สำเร็จ: ' + err.message;
+      } finally {
+        $('export').disabled = false;
+      }
+    };
+
     $('login').onsubmit = async e => {
       e.preventDefault();
       let email = $('user').value.trim().toLowerCase();
@@ -352,6 +463,8 @@
       }, showError);
       if (isMain) {
         $('day').value = bangkokDay();
+        $('to').value = bangkokDay();
+        $('from').value = addDays(bangkokDay(), 1 - ROUND_DAYS);
         loadReport();
       }
     });
