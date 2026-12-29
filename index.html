@@ -108,6 +108,7 @@
       <tbody id="historyRows"></tbody>
     </table>
     <button id="historyClose" class="big">ปิด</button>
+    <p><button id="removePerson">ลบพนักงานคนนี้</button></p>
   </dialog>
 
   <script src="https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js"></script>
@@ -116,7 +117,7 @@
     import { initializeApp } from 'https://www.gstatic.com/firebasejs/13.5.1/firebase-app.js';
     import { getAuth, signInWithEmailAndPassword, onAuthStateChanged, signOut }
       from 'https://www.gstatic.com/firebasejs/13.5.1/firebase-auth.js';
-    import { getFirestore, collection, doc, addDoc, getDoc, getDocs, deleteDoc, onSnapshot, query, where, orderBy, serverTimestamp }
+    import { getFirestore, collection, doc, addDoc, getDoc, getDocs, deleteDoc, onSnapshot, writeBatch, query, where, orderBy, serverTimestamp }
       from 'https://www.gstatic.com/firebasejs/13.5.1/firebase-firestore.js';
 
     const app = initializeApp({
@@ -152,6 +153,7 @@
     const EARLY_BEFORE = '18:30';
     let dayLogs = [];
     let people = [];
+    let peopleLoaded = false;
     let ready = false;
     let cameraRun = 0;
     let models = null;
@@ -279,13 +281,37 @@
       });
     };
 
+    // รายชื่อหลักคือหน้าที่ลงทะเบียน ลบชื่อออกแล้วตารางทุกตารางจะไม่แสดงคนนั้น (ข้อมูลสแกนเดิมยังอยู่ใน Firestore)
+    const staffNames = () => [...new Set(people.map(p => p.name))].sort((a, b) => a.localeCompare(b, 'th'));
+
+    // เตือน 2 ครั้งก่อนลบคนออกจากรายชื่อ
+    function confirmRemove(name) {
+      return confirm(`ลบ ${name} ออกจากรายชื่อพนักงาน?\n\nชื่อนี้จะหายจากทุกตารางและ Excel และจะสแกนหน้าเข้างานไม่ได้`)
+        && confirm(`เตือนอีกครั้ง: ยืนยันลบ ${name} ใช่ไหม?\n\nประวัติเก่าจะถูกซ่อนไว้ ไม่ได้ลบ ถ้าจะใช้งานอีกให้ลงทะเบียนหน้าใหม่ด้วยชื่อเดิม`);
+    }
+
+    async function removePerson(name) {
+      if (!confirmRemove(name)) return;
+      try {
+        const batch = writeBatch(db);
+        for (const p of people.filter(p => p.name === name)) batch.delete(doc(db, 'faces', p.id));
+        await batch.commit();
+        $('history').close();
+        $('message').textContent = `ลบ ${name} แล้ว`;
+      } catch (err) {
+        $('historyInfo').textContent = 'ลบไม่สำเร็จ: ' + err.message;
+      }
+    }
+    $('removePerson').onclick = () => removePerson($('historyName').textContent);
+
     function row(cells, path) {
       const tr = document.createElement('tr');
       for (const text of cells) tr.insertCell().textContent = text;
       const button = document.createElement('button');
       button.textContent = 'ลบ';
       button.onclick = async () => {
-        if (!confirm(`ลบรายการของ ${path.name}?`)) return;
+        const isLastFace = path.collection === 'faces' && people.filter(p => p.name === path.name).length === 1;
+        if (isLastFace ? !confirmRemove(path.name) : !confirm(`ลบรายการของ ${path.name}?`)) return;
         try { await deleteDoc(doc(db, path.collection, path.id)); }
         catch (err) { $('message').textContent = 'ลบไม่สำเร็จ: ' + err.message; }
       };
@@ -297,8 +323,7 @@
 
     // หนึ่งแถวต่อหนึ่งคน: เข้าครั้งแรกและออกครั้งสุดท้ายของวัน
     function renderSummary() {
-      const names = [...new Set([...people.map(p => p.name), ...dayLogs.map(x => x.name)])]
-        .sort((a, b) => a.localeCompare(b, 'th'));
+      const names = staffNames();
       const count = Math.max(STAFF_COUNT, names.length);
       const rows = [];
       for (let i = 0; i < count; i++) {
@@ -408,12 +433,48 @@
       return el;
     }
 
+    const TOTALS = ['มา', 'สาย', 'ออกก่อน', ...Object.values(BRANCHES).filter(b => b !== 'main')];
+    const WEEKDAYS = ['อา.', 'จ.', 'อ.', 'พ.', 'พฤ.', 'ศ.', 'ส.'];
+    const weekday = day => new Date(`${day}T00:00:00Z`).getUTCDay();
+    const isWeekend = day => [0, 6].includes(weekday(day));
+
+    // ข้อมูลของตาราง ใช้ร่วมกันทั้งบนเว็บและใน Excel: หนึ่งคนมีหนึ่งช่องต่อวัน และยอดรวมตามลำดับใน TOTALS
+    function buildGrid(days, names, logs) {
+      const byPerson = new Map(names.map(name => [name, new Map()]));
+      for (const x of logs) {
+        const byDay = byPerson.get(x.name);
+        if (!byDay) continue;
+        const day = dayOf(x.time);
+        if (!byDay.has(day)) byDay.set(day, []);
+        byDay.get(day).push(x);
+      }
+      return names.map(name => {
+        const total = Object.fromEntries(TOTALS.map(t => [t, 0]));
+        const cells = days.map(day => {
+          const mine = byPerson.get(name).get(day);
+          if (!mine) return { day, timeIn: '', timeOut: '', at: [] };
+          const ins = mine.filter(x => x.type === 'in');
+          const last = mine.findLast(x => x.type === 'out');
+          const timeIn = ins[0] ? timeFormat.format(ins[0].time) : '-';
+          const timeOut = last ? timeFormat.format(last.time) : '-';
+          const isLate = !!ins[0] && timeIn > LATE_AFTER;
+          const isEarly = !!last && timeOut < EARLY_BEFORE;
+          // สาขาที่กดเข้างาน ถ้าวันนั้นไม่ได้กดเข้า ใช้สาขาที่กดออก
+          const at = [...new Set((ins.length ? ins : mine).map(x => BRANCHES[x.device] ?? '?'))];
+          total['มา']++;
+          if (isLate) total['สาย']++;
+          if (isEarly) total['ออกก่อน']++;
+          for (const b of at) if (b in total) total[b]++;
+          return { day, timeIn, timeOut, isLate, isEarly, at };
+        });
+        return { name, cells, totals: TOTALS.map(t => total[t]) };
+      });
+    }
+
     // ตารางทั้งเดือน: คนละ 3 แถว (เข้า ออก สาขา) หนึ่งช่องต่อหนึ่งวัน
     function renderMonth() {
       if (!monthLogs) return;
       const days = monthDays();
-      const branches = Object.values(BRANCHES).filter(b => b !== 'main');
-      const totals = ['มา', 'สาย', 'ออกก่อน', ...branches];
 
       const head = document.createElement('thead');
       const dates = head.insertRow();
@@ -421,26 +482,14 @@
       cell(dates, 'ชื่อ', 'c1', 'th').rowSpan = 2;
       cell(dates, '', 'c2', 'th').rowSpan = 2;
       for (const day of days) {
-        const date = new Date(`${day}T00:00:00Z`);
-        const off = [0, 6].includes(date.getUTCDay()) ? 'off' : '';
-        cell(dates, date.getUTCDate(), off, 'th');
-        cell(weekdays, ['อา.', 'จ.', 'อ.', 'พ.', 'พฤ.', 'ศ.', 'ส.'][date.getUTCDay()], off, 'th');
+        const off = isWeekend(day) ? 'off' : '';
+        cell(dates, Number(day.slice(8)), off, 'th');
+        cell(weekdays, WEEKDAYS[weekday(day)], off, 'th');
       }
-      for (const text of totals) cell(dates, text, '', 'th');
-      for (const text of totals) cell(weekdays, 'วัน', '', 'th');
+      for (const text of TOTALS) cell(dates, text, '', 'th');
+      for (const text of TOTALS) cell(weekdays, 'วัน', '', 'th');
 
-      const byPerson = new Map();
-      for (const p of people) byPerson.set(p.name, new Map());
-      for (const x of monthLogs) {
-        if (!byPerson.has(x.name)) byPerson.set(x.name, new Map());
-        const byDay = byPerson.get(x.name);
-        const day = dayOf(x.time);
-        if (!byDay.has(day)) byDay.set(day, []);
-        byDay.get(day).push(x);
-      }
-      const names = [...byPerson.keys()].sort((a, b) => a.localeCompare(b, 'th'));
-
-      const bodies = names.map((name, i) => {
+      const bodies = buildGrid(days, staffNames(), monthLogs).map((person, i) => {
         const body = document.createElement('tbody');
         if (i % 2) body.className = 'alt';
         const inRow = body.insertRow();
@@ -448,32 +497,16 @@
         const branchRow = body.insertRow();
         const nameCell = cell(inRow, '', 'c1', 'th');
         nameCell.rowSpan = 3;
-        nameCell.append(nameButton(name));
+        nameCell.append(nameButton(person.name));
         cell(inRow, 'เข้า', 'c2');
         cell(outRow, 'ออก', 'c2');
         cell(branchRow, 'สาขา', 'c2');
-        let late = 0, early = 0;
-        const daysAt = Object.fromEntries(branches.map(b => [b, 0]));
-        for (const day of days) {
-          const mine = byPerson.get(name).get(day) ?? [];
-          const ins = mine.filter(x => x.type === 'in');
-          const last = mine.findLast(x => x.type === 'out');
-          const timeIn = ins[0] ? timeFormat.format(ins[0].time) : mine.length ? '-' : '';
-          const timeOut = last ? timeFormat.format(last.time) : mine.length ? '-' : '';
-          const isLate = !!ins[0] && timeIn > LATE_AFTER;
-          const isEarly = !!last && timeOut < EARLY_BEFORE;
-          if (isLate) late++;
-          if (isEarly) early++;
-          cell(inRow, timeIn, isLate ? 'warn' : '');
-          cell(outRow, timeOut, isEarly ? 'warn' : '');
-          // สาขาที่กดเข้างาน ถ้าวันนั้นไม่ได้กดเข้า ใช้สาขาที่กดออก
-          const at = [...new Set((ins.length ? ins : mine).map(x => BRANCHES[x.device] ?? '?'))];
-          for (const b of at) if (b in daysAt) daysAt[b]++;
-          cell(branchRow, at.join('\n'), 'branch');
+        for (const c of person.cells) {
+          cell(inRow, c.timeIn, c.isLate ? 'warn' : '');
+          cell(outRow, c.timeOut, c.isEarly ? 'warn' : '');
+          cell(branchRow, c.at.join('\n'), 'branch');
         }
-        for (const n of [byPerson.get(name).size, late, early, ...Object.values(daysAt)]) {
-          cell(inRow, n || '-').rowSpan = 3;
-        }
+        for (const n of person.totals) cell(inRow, n || '-').rowSpan = 3;
         return body;
       });
       $('grid').replaceChildren(head, ...bodies);
@@ -531,12 +564,15 @@
           return { ...x, id: d.id, time: x.time.toDate() };
         });
         renderSummary();
-        $('rows').replaceChildren(...dayLogs.map(x => {
-          return row(
-            [timeFormat.format(x.time), x.name, x.type === 'in' ? 'เข้างาน' : 'ออกงาน', BRANCHES[x.device] ?? '?'],
-            { collection: 'logs', id: x.id, name: x.name });
-        }));
+        renderRows();
       }, showError);
+    }
+
+    function renderRows() {
+      const names = new Set(staffNames());
+      $('rows').replaceChildren(...dayLogs.filter(x => names.has(x.name)).map(x => row(
+        [timeFormat.format(x.time), x.name, x.type === 'in' ? 'เข้างาน' : 'ออกงาน', BRANCHES[x.device] ?? '?'],
+        { collection: 'logs', id: x.id, name: x.name })));
     }
 
     $('day').onchange = loadReport;
@@ -544,68 +580,89 @@
     const ROUND_DAYS = 31;
     const addDays = (day, n) => new Date(Date.parse(`${day}T00:00:00Z`) + n * 86400000).toISOString().slice(0, 10);
     const dayOf = date => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Bangkok' }).format(date);
-    const shortDay = day => `${day.slice(8)}/${day.slice(5, 7)}`;
+    const longDay = day => day.split('-').reverse().join('/');
 
+    // แท็บแรกหน้าตาเหมือนตารางเขียวบนเว็บ แท็บที่สองเป็นรายการยาวไว้กรองชื่อ
     function buildWorkbook(days, names, logs) {
+      const GREEN = 'FF2E7D32', PALE = 'FFEAF7EA', WHITE = 'FFFFFFFF', RED = 'FFCC0000';
+      const fill = argb => ({ type: 'pattern', pattern: 'solid', fgColor: { argb } });
+      const thin = { style: 'thin', color: { argb: 'FFCCCCCC' } };
+      const thick = { style: 'medium', color: { argb: GREEN } };
+      const center = { vertical: 'middle', horizontal: 'center', wrapText: true };
+      const people = buildGrid(days, names, logs);
       const book = new ExcelJS.Workbook();
-      const summary = book.addWorksheet('สรุป', { views: [{ state: 'frozen', xSplit: 2, ySplit: 1 }] });
-      const detail = book.addWorksheet('รายวัน', { views: [{ state: 'frozen', ySplit: 1 }] });
-      summary.addRow(['ชื่อ', '', ...days.map(shortDay), 'มา (วัน)', 'สาย (วัน)', 'ออกก่อน (วัน)']);
-      detail.addRow(['วันที่', 'ชื่อ', 'เข้า', 'ออก', 'หมายเหตุ']);
-      const red = { color: { argb: 'FFCC0000' }, bold: true };
-      const records = [];
 
-      for (const name of names) {
-        const ins = [name, 'เข้า'];
-        const outs = [name, 'ออก'];
-        const redIn = [];
-        const redOut = [];
-        let present = 0, late = 0, early = 0;
-        days.forEach((day, i) => {
-          const mine = logs.filter(x => x.name === name && dayOf(x.time) === day);
-          if (!mine.length) { ins.push(''); outs.push(''); return; }
-          const first = mine.find(x => x.type === 'in');
-          const last = mine.findLast(x => x.type === 'out');
-          const timeIn = first ? timeFormat.format(first.time) : '-';
-          const timeOut = last ? timeFormat.format(last.time) : '-';
-          const isLate = !!first && timeIn > LATE_AFTER;
-          const isEarly = !!last && timeOut < EARLY_BEFORE;
-          ins.push(timeIn);
-          outs.push(timeOut);
-          present++;
-          if (isLate) { late++; redIn.push(i + 3); }
-          if (isEarly) { early++; redOut.push(i + 3); }
-          const notes = [
-            isLate && 'สาย', isEarly && 'ออกก่อน',
-            !first && 'ไม่ได้สแกนเข้า', !last && 'ไม่ได้สแกนออก'
-          ].filter(Boolean).join(', ');
-          records.push({ day, cells: [day.split('-').reverse().join('/'), name, timeIn, timeOut, notes], isLate, isEarly });
-        });
-        const inRow = summary.addRow([...ins, present, late, early]);
-        const outRow = summary.addRow(outs);
-        redIn.forEach(c => { inRow.getCell(c).font = red; });
-        redOut.forEach(c => { outRow.getCell(c).font = red; });
-        for (const c of [1, days.length + 3, days.length + 4, days.length + 5]) {
-          summary.mergeCells(inRow.number, c, outRow.number, c);
+      const sheet = book.addWorksheet('ตารางเข้างาน', {
+        views: [{ state: 'frozen', xSplit: 2, ySplit: 3 }],
+        pageSetup: { orientation: 'landscape', paperSize: 9, fitToPage: true, fitToWidth: 1, fitToHeight: 0, printTitlesRow: '1:3' }
+      });
+      const lastDay = days.length + 2;
+      const width = lastDay + TOTALS.length;
+      const oneMonth = days[0].slice(0, 7) === days.at(-1).slice(0, 7);
+      sheet.addRow([`ตารางเข้างานของพนักงาน ${longDay(days[0])} - ${longDay(days.at(-1))}`]);
+      sheet.addRow(['ชื่อ', '', ...days.map(d => oneMonth ? Number(d.slice(8)) : `${Number(d.slice(8))}/${Number(d.slice(5, 7))}`), ...TOTALS]);
+      sheet.addRow(['', '', ...days.map(d => WEEKDAYS[weekday(d)]), ...TOTALS.map(() => 'วัน')]);
+      for (let r = 1; r <= 3; r++) {
+        for (let c = 1; c <= width; c++) {
+          const cell = sheet.getCell(r, c);
+          const off = r > 1 && c > 2 && c <= lastDay && isWeekend(days[c - 3]);
+          cell.fill = fill(off ? WHITE : GREEN);
+          cell.font = { bold: true, size: r === 1 ? 16 : 11, color: { argb: off ? RED : WHITE } };
+          cell.alignment = center;
+          cell.border = { top: thin, left: thin, bottom: thin, right: thin };
         }
       }
+      sheet.mergeCells(1, 1, 1, width);
+      sheet.mergeCells(2, 1, 3, 1);
+      sheet.mergeCells(2, 2, 3, 2);
+      sheet.getRow(1).height = 30;
 
-      records.sort((a, b) => a.day.localeCompare(b.day));
-      for (const r of records) {
-        const row = detail.addRow(r.cells);
-        if (r.isLate) row.getCell(3).font = red;
-        if (r.isEarly) row.getCell(4).font = red;
-      }
+      people.forEach((person, i) => {
+        const top = sheet.rowCount + 1;
+        sheet.addRow([person.name, 'เข้า', ...person.cells.map(c => c.timeIn), ...person.totals.map(n => n || '-')]);
+        sheet.addRow(['', 'ออก', ...person.cells.map(c => c.timeOut)]);
+        sheet.addRow(['', 'สาขา', ...person.cells.map(c => c.at.join('\n'))]);
+        for (let r = top; r < top + 3; r++) {
+          for (let c = 1; c <= width; c++) {
+            const cell = sheet.getCell(r, c);
+            const day = person.cells[c - 3];
+            const warn = (r === top && day?.isLate) || (r === top + 1 && day?.isEarly);
+            cell.fill = fill(i % 2 ? PALE : WHITE);
+            cell.font = { size: 11, bold: warn || c === 1, color: { argb: warn ? RED : 'FF000000' } };
+            cell.alignment = center;
+            cell.border = { top: thin, left: thin, right: thin, bottom: r === top + 2 || c === 1 || c > lastDay ? thick : thin };
+          }
+        }
+        sheet.getRow(top).height = 18;
+        sheet.getRow(top + 1).height = 18;
+        // แถวสาขาสูงขึ้นเมื่อวันเดียวไปหลายสาขา
+        sheet.getRow(top + 2).height = 18 * Math.max(1, ...person.cells.map(c => c.at.length));
+        for (const c of [1, ...TOTALS.map((_, n) => lastDay + 1 + n)]) sheet.mergeCells(top, c, top + 2, c);
+      });
+      for (let c = 1; c <= width; c++) sheet.getColumn(c).width = c === 1 ? 20 : c > lastDay ? 9 : 7;
 
-      summary.columns.forEach((c, i) => { c.width = i === 0 ? 20 : i > days.length + 1 ? 13 : 7; });
-      detail.columns.forEach((c, i) => { c.width = [13, 22, 9, 9, 32][i]; });
-      detail.autoFilter = 'A1:E1';
-      for (const sheet of [summary, detail]) {
-        sheet.getRow(1).font = { bold: true };
-        sheet.eachRow(row => row.eachCell({ includeEmpty: true }, cell => {
-          cell.alignment = { vertical: 'middle', horizontal: 'center' };
-        }));
-      }
+      const detail = book.addWorksheet('รายวัน', { views: [{ state: 'frozen', ySplit: 1 }] });
+      detail.addRow(['วันที่', 'ชื่อ', 'เข้า', 'ออก', 'สาขา', 'หมายเหตุ']);
+      days.forEach((day, i) => {
+        for (const { name, cells } of people) {
+          const c = cells[i];
+          if (!c.at.length) continue;
+          const notes = [
+            c.isLate && 'สาย', c.isEarly && 'ออกก่อน',
+            c.timeIn === '-' && 'ไม่ได้สแกนเข้า', c.timeOut === '-' && 'ไม่ได้สแกนออก'
+          ].filter(Boolean).join(', ');
+          const row = detail.addRow([longDay(day), name, c.timeIn, c.timeOut, c.at.join(', '), notes]);
+          if (c.isLate) row.getCell(3).font = { color: { argb: RED }, bold: true };
+          if (c.isEarly) row.getCell(4).font = { color: { argb: RED }, bold: true };
+        }
+      });
+      detail.columns.forEach((c, i) => { c.width = [13, 22, 9, 9, 12, 32][i]; });
+      detail.autoFilter = 'A1:F1';
+      detail.eachRow(row => row.eachCell({ includeEmpty: true }, cell => { cell.alignment = center; }));
+      detail.getRow(1).eachCell(cell => {
+        cell.fill = fill(GREEN);
+        cell.font = { bold: true, color: { argb: WHITE } };
+      });
       return book;
     }
 
@@ -618,6 +675,7 @@
       const to = $('to').value;
       if (!from || !to || to < from) { $('message').textContent = 'เลือกวันเริ่มและวันสิ้นสุดให้ถูกต้อง'; return; }
       if (to > addDays(from, ROUND_DAYS - 1)) { $('message').textContent = `เลือกได้ไม่เกิน ${ROUND_DAYS} วันต่อรอบ`; return; }
+      if (!peopleLoaded) { $('message').textContent = 'กำลังโหลดรายชื่อ ลองอีกครั้ง'; return; }
       const days = [];
       for (let day = from; day <= to; day = addDays(day, 1)) days.push(day);
       $('export').disabled = true;
@@ -628,9 +686,7 @@
           where('time', '<', new Date(`${addDays(to, 1)}T00:00:00+07:00`)),
           orderBy('time')));
         const logs = snap.docs.map(d => ({ ...d.data(), time: d.data().time.toDate() }));
-        const names = [...new Set([...people.map(p => p.name), ...logs.map(x => x.name)])]
-          .sort((a, b) => a.localeCompare(b, 'th'));
-        const data = await buildWorkbook(days, names, logs).xlsx.writeBuffer();
+        const data = await buildWorkbook(days, staffNames(), logs).xlsx.writeBuffer();
         const link = document.createElement('a');
         link.href = URL.createObjectURL(new Blob([data],
           { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
@@ -670,6 +726,7 @@
       $('history').close();
       stopCamera();
       people = [];
+      peopleLoaded = false;
       dayLogs = [];
       $('summary').replaceChildren();
       $('rows').replaceChildren();
@@ -686,8 +743,10 @@
       if (!isMain) startCamera();
       stopFaces = onSnapshot(collection(db, 'faces'), snap => {
         people = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+        peopleLoaded = true;
         if (isMain) {
           renderSummary();
+          renderRows();
           renderMonth();
           $('faceRows').replaceChildren(...people.map(p =>
             row([p.name, BRANCHES[p.device] ?? '?'], { collection: 'faces', id: p.id, name: p.name })));
