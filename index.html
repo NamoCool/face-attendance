@@ -14,6 +14,9 @@
   table { margin: 8px auto; border-collapse: collapse; }
   td, th { border: 1px solid #ccc; padding: 6px 10px; }
   .warn { color: #c00; font-weight: bold; }
+  .name { margin: 0; border: 0; background: none; color: #06c; text-decoration: underline; cursor: pointer; }
+  #history { box-sizing: border-box; width: 480px; max-width: calc(100% - 24px); max-height: 85vh; padding: 12px; }
+  #history h2 { margin: 4px 0; overflow-wrap: anywhere; }
 </style>
 </head>
 <body>
@@ -52,6 +55,7 @@
       <div>ถึง <input type="date" id="to"></div>
       <button id="export" class="big">ดาวน์โหลด Excel</button>
       <h2>รายงาน</h2>
+      <p>กดที่ชื่อเพื่อดูประวัติว่าไปเข้างานที่สาขาไหน วันไหน</p>
       <input type="date" id="day">
       <table>
         <thead><tr><th>ลำดับ</th><th>ชื่อ</th><th>เข้า</th><th>ออก</th></tr></thead>
@@ -73,6 +77,16 @@
       </details>
     </section>
   </div>
+
+  <dialog id="history">
+    <h2 id="historyName"></h2>
+    <p id="historyInfo"></p>
+    <table id="historyTable">
+      <thead><tr><th>วันที่</th><th>สาขา</th><th>เข้า</th><th>ออก</th></tr></thead>
+      <tbody id="historyRows"></tbody>
+    </table>
+    <button id="historyClose" class="big">ปิด</button>
+  </dialog>
 
   <script src="https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js"></script>
@@ -122,6 +136,7 @@
     let busy = false;
     let stopFaces = null;
     let stopLogs = null;
+    let stopHistory = null;
 
     function setButtons() {
       for (const id of ['in', 'out', 'register']) $(id).disabled = !ready || busy || !auth.currentUser;
@@ -268,7 +283,8 @@
         const last = mine.findLast(x => x.type === 'out');
         const tr = document.createElement('tr');
         tr.insertCell().textContent = i + 1;
-        tr.insertCell().textContent = name ?? 'ยังไม่ลงทะเบียน';
+        if (name) tr.insertCell().append(nameButton(name));
+        else tr.insertCell().textContent = 'ยังไม่ลงทะเบียน';
         addTime(tr, first, t => t > LATE_AFTER, 'สาย');
         addTime(tr, last, t => t < EARLY_BEFORE, 'ออกก่อน');
         rows.push(tr);
@@ -288,6 +304,70 @@
         cell.append(tag);
       }
     }
+
+    function nameButton(name) {
+      const button = document.createElement('button');
+      button.className = 'name';
+      button.textContent = name;
+      button.onclick = () => openHistory(name);
+      return button;
+    }
+
+    // ประวัติของหนึ่งคน: หนึ่งแถวต่อหนึ่งวันต่อหนึ่งสาขา วันล่าสุดอยู่บน
+    function openHistory(name) {
+      stopHistory?.();
+      $('historyName').textContent = name;
+      $('historyInfo').textContent = 'กำลังโหลด...';
+      $('historyTable').hidden = true;
+      $('historyRows').replaceChildren();
+      if (!$('history').open) $('history').showModal();
+      // เรียงลำดับในเครื่อง จะได้ไม่ต้องสร้าง index เพิ่มใน Firestore
+      stopHistory = onSnapshot(query(collection(db, 'logs'), where('name', '==', name)), snap => {
+        renderHistory(snap.docs
+          .map(d => ({ ...d.data(), time: d.data().time.toDate() }))
+          .sort((a, b) => a.time - b.time));
+      }, err => { $('historyInfo').textContent = 'โหลดประวัติไม่สำเร็จ: ' + err.message; });
+    }
+
+    function renderHistory(logs) {
+      const visits = new Map();
+      const firstIn = new Map();
+      const lastOut = new Map();
+      for (const x of logs) {
+        const day = dayOf(x.time);
+        const branch = BRANCHES[x.device] ?? '?';
+        const key = `${day} ${branch}`;
+        if (!visits.has(key)) visits.set(key, { day, branch });
+        const visit = visits.get(key);
+        if (x.type === 'in') {
+          visit.in ??= x;
+          if (!firstIn.has(day)) firstIn.set(day, x);
+        } else {
+          visit.out = x;
+          lastOut.set(day, x);
+        }
+      }
+      const daysAt = {};
+      const rows = [...visits.values()].reverse().map(v => {
+        daysAt[v.branch] = (daysAt[v.branch] ?? 0) + 1;
+        const tr = document.createElement('tr');
+        const [year, month, date] = v.day.split('-').map(Number);
+        tr.insertCell().textContent = `${date}/${month}/${year}`;
+        tr.insertCell().textContent = v.branch;
+        // สายและออกก่อนดูจากทั้งวัน ไม่ใช่ทีละสาขา
+        addTime(tr, v.in, t => v.in === firstIn.get(v.day) && t > LATE_AFTER, 'สาย');
+        addTime(tr, v.out, t => v.out === lastOut.get(v.day) && t < EARLY_BEFORE, 'ออกก่อน');
+        return tr;
+      });
+      $('historyInfo').textContent = rows.length
+        ? Object.keys(daysAt).sort().map(b => `${b} ${daysAt[b]} วัน`).join(' · ')
+        : 'ยังไม่มีประวัติ';
+      $('historyTable').hidden = !rows.length;
+      $('historyRows').replaceChildren(...rows);
+    }
+
+    $('historyClose').onclick = () => $('history').close();
+    $('history').onclose = () => { stopHistory?.(); stopHistory = null; };
 
     function loadReport() {
       dayLogs = [];
@@ -437,6 +517,7 @@
     onAuthStateChanged(auth, user => {
       stopFaces?.();
       stopLogs?.();
+      $('history').close();
       stopCamera();
       people = [];
       dayLogs = [];
