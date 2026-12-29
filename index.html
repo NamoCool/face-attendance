@@ -15,6 +15,20 @@
   td, th { border: 1px solid #ccc; padding: 6px 10px; }
   .warn { color: #c00; font-weight: bold; }
   .name { margin: 0; border: 0; background: none; color: #06c; text-decoration: underline; cursor: pointer; }
+  #gridBox { overflow: auto; max-height: 80vh; border: 1px solid #ccc; }
+  #grid { margin: 0 auto; border-collapse: separate; border-spacing: 0; font-size: 14px; white-space: nowrap; }
+  #grid th, #grid td { border: 0; border-right: 1px solid #ccc; border-bottom: 1px solid #ccc; padding: 5px 6px; background: #fff; }
+  #grid tbody.alt th, #grid tbody.alt td { background: #eaf7ea; }
+  #grid tbody tr:last-child > *, #grid tbody [rowspan] { border-bottom: 2px solid #3a9d3a; }
+  #grid thead th { background: #2e7d32; color: #fff; }
+  #grid thead th.off { background: #fff; color: #c00; }
+  #grid thead { position: sticky; top: 0; z-index: 2; }
+  #grid .c1, #grid .c2 { position: sticky; z-index: 1; }
+  #grid .c1 { left: 0; box-sizing: border-box; width: 104px; min-width: 104px; max-width: 104px; white-space: normal; overflow-wrap: anywhere; }
+  #grid .c2 { left: 104px; }
+  #grid .c1 .name { font-size: 14px; padding: 6px 0; }
+  #grid .branch { white-space: pre-line; }
+  #month { display: inline-block; min-width: 150px; font-size: 18px; font-weight: bold; }
   #history { box-sizing: border-box; width: 480px; max-width: calc(100% - 24px); max-height: 85vh; padding: 12px; }
   #history h2 { margin: 4px 0; overflow-wrap: anywhere; }
 </style>
@@ -50,11 +64,19 @@
     <p id="message"></p>
 
     <section id="report" hidden>
+      <h2>ตารางเข้างานของพนักงาน</h2>
+      <div>
+        <button id="prevMonth" aria-label="เดือนก่อน">◀</button>
+        <span id="month"></span>
+        <button id="nextMonth" aria-label="เดือนถัดไป">▶</button>
+      </div>
+      <p><span class="warn">เวลาสีแดง</span> คือ สาย หรือ ออกก่อน · กดที่ชื่อเพื่อดูประวัติทั้งหมด</p>
+      <div id="gridBox"><table id="grid"></table></div>
       <h2>ดาวน์โหลด Excel</h2>
       <div>ตั้งแต่ <input type="date" id="from"></div>
       <div>ถึง <input type="date" id="to"></div>
       <button id="export" class="big">ดาวน์โหลด Excel</button>
-      <h2>รายงาน</h2>
+      <h2>รายงานรายวัน</h2>
       <p>กดที่ชื่อเพื่อดูประวัติว่าไปเข้างานที่สาขาไหน วันไหน</p>
       <input type="date" id="day">
       <table>
@@ -137,6 +159,9 @@
     let stopFaces = null;
     let stopLogs = null;
     let stopHistory = null;
+    let stopMonth = null;
+    let month = '';
+    let monthLogs = null;
 
     function setButtons() {
       for (const id of ['in', 'out', 'register']) $(id).disabled = !ready || busy || !auth.currentUser;
@@ -369,6 +394,128 @@
     $('historyClose').onclick = () => $('history').close();
     $('history').onclose = () => { stopHistory?.(); stopHistory = null; };
 
+    const monthDays = () => {
+      const [year, m] = month.split('-').map(Number);
+      const count = new Date(Date.UTC(year, m, 0)).getUTCDate();
+      return Array.from({ length: count }, (_, i) => `${month}-${String(i + 1).padStart(2, '0')}`);
+    };
+
+    function cell(tr, text, className = '', tag = 'td') {
+      const el = document.createElement(tag);
+      el.textContent = text;
+      el.className = className;
+      tr.append(el);
+      return el;
+    }
+
+    // ตารางทั้งเดือน: คนละ 3 แถว (เข้า ออก สาขา) หนึ่งช่องต่อหนึ่งวัน
+    function renderMonth() {
+      if (!monthLogs) return;
+      const days = monthDays();
+      const branches = Object.values(BRANCHES).filter(b => b !== 'main');
+      const totals = ['มา', 'สาย', 'ออกก่อน', ...branches];
+
+      const head = document.createElement('thead');
+      const dates = head.insertRow();
+      const weekdays = head.insertRow();
+      cell(dates, 'ชื่อ', 'c1', 'th').rowSpan = 2;
+      cell(dates, '', 'c2', 'th').rowSpan = 2;
+      for (const day of days) {
+        const date = new Date(`${day}T00:00:00Z`);
+        const off = [0, 6].includes(date.getUTCDay()) ? 'off' : '';
+        cell(dates, date.getUTCDate(), off, 'th');
+        cell(weekdays, ['อา.', 'จ.', 'อ.', 'พ.', 'พฤ.', 'ศ.', 'ส.'][date.getUTCDay()], off, 'th');
+      }
+      for (const text of totals) cell(dates, text, '', 'th');
+      for (const text of totals) cell(weekdays, 'วัน', '', 'th');
+
+      const byPerson = new Map();
+      for (const p of people) byPerson.set(p.name, new Map());
+      for (const x of monthLogs) {
+        if (!byPerson.has(x.name)) byPerson.set(x.name, new Map());
+        const byDay = byPerson.get(x.name);
+        const day = dayOf(x.time);
+        if (!byDay.has(day)) byDay.set(day, []);
+        byDay.get(day).push(x);
+      }
+      const names = [...byPerson.keys()].sort((a, b) => a.localeCompare(b, 'th'));
+
+      const bodies = names.map((name, i) => {
+        const body = document.createElement('tbody');
+        if (i % 2) body.className = 'alt';
+        const inRow = body.insertRow();
+        const outRow = body.insertRow();
+        const branchRow = body.insertRow();
+        const nameCell = cell(inRow, '', 'c1', 'th');
+        nameCell.rowSpan = 3;
+        nameCell.append(nameButton(name));
+        cell(inRow, 'เข้า', 'c2');
+        cell(outRow, 'ออก', 'c2');
+        cell(branchRow, 'สาขา', 'c2');
+        let late = 0, early = 0;
+        const daysAt = Object.fromEntries(branches.map(b => [b, 0]));
+        for (const day of days) {
+          const mine = byPerson.get(name).get(day) ?? [];
+          const ins = mine.filter(x => x.type === 'in');
+          const last = mine.findLast(x => x.type === 'out');
+          const timeIn = ins[0] ? timeFormat.format(ins[0].time) : mine.length ? '-' : '';
+          const timeOut = last ? timeFormat.format(last.time) : mine.length ? '-' : '';
+          const isLate = !!ins[0] && timeIn > LATE_AFTER;
+          const isEarly = !!last && timeOut < EARLY_BEFORE;
+          if (isLate) late++;
+          if (isEarly) early++;
+          cell(inRow, timeIn, isLate ? 'warn' : '');
+          cell(outRow, timeOut, isEarly ? 'warn' : '');
+          // สาขาที่กดเข้างาน ถ้าวันนั้นไม่ได้กดเข้า ใช้สาขาที่กดออก
+          const at = [...new Set((ins.length ? ins : mine).map(x => BRANCHES[x.device] ?? '?'))];
+          for (const b of at) if (b in daysAt) daysAt[b]++;
+          cell(branchRow, at.join('\n'), 'branch');
+        }
+        for (const n of [byPerson.get(name).size, late, early, ...Object.values(daysAt)]) {
+          cell(inRow, n || '-').rowSpan = 3;
+        }
+        return body;
+      });
+      $('grid').replaceChildren(head, ...bodies);
+    }
+
+    function loadMonth() {
+      stopMonth?.();
+      monthLogs = null;
+      $('grid').replaceChildren();
+      const days = monthDays();
+      $('month').textContent = new Intl.DateTimeFormat('th-TH-u-ca-gregory', { timeZone: 'UTC', month: 'long', year: 'numeric' })
+        .format(new Date(`${days[0]}T00:00:00Z`));
+      const q = query(collection(db, 'logs'),
+        where('time', '>=', new Date(`${days[0]}T00:00:00+07:00`)),
+        where('time', '<', new Date(`${addDays(days.at(-1), 1)}T00:00:00+07:00`)),
+        orderBy('time'));
+      stopMonth = onSnapshot(q, snap => {
+        const isFirst = !monthLogs;
+        monthLogs = snap.docs.map(d => ({ ...d.data(), time: d.data().time.toDate() }));
+        renderMonth();
+        if (isFirst) showToday();
+      }, showError);
+    }
+
+    // เดือนนี้: เลื่อนตารางให้เห็นวันนี้เลย เดือนอื่น: เริ่มที่วันที่ 1
+    function showToday() {
+      const box = $('gridBox');
+      box.scrollLeft = 0;
+      const i = monthDays().indexOf(bangkokDay());
+      if (i < 0) return;
+      const today = $('grid').rows[0].cells[i + 2].getBoundingClientRect();
+      box.scrollLeft = Math.max(0, today.right - box.getBoundingClientRect().left - box.clientWidth);
+    }
+
+    function moveMonth(n) {
+      const [year, m] = month.split('-').map(Number);
+      month = new Date(Date.UTC(year, m - 1 + n, 1)).toISOString().slice(0, 7);
+      loadMonth();
+    }
+    $('prevMonth').onclick = () => moveMonth(-1);
+    $('nextMonth').onclick = () => moveMonth(1);
+
     function loadReport() {
       dayLogs = [];
       stopLogs?.();
@@ -517,6 +664,9 @@
     onAuthStateChanged(auth, user => {
       stopFaces?.();
       stopLogs?.();
+      stopMonth?.();
+      monthLogs = null;
+      $('grid').replaceChildren();
       $('history').close();
       stopCamera();
       people = [];
@@ -538,6 +688,7 @@
         people = snap.docs.map(d => ({ id: d.id, ...d.data() }));
         if (isMain) {
           renderSummary();
+          renderMonth();
           $('faceRows').replaceChildren(...people.map(p =>
             row([p.name, BRANCHES[p.device] ?? '?'], { collection: 'faces', id: p.id, name: p.name })));
         }
@@ -547,6 +698,8 @@
         $('to').value = bangkokDay();
         $('from').value = addDays(bangkokDay(), 1 - ROUND_DAYS);
         loadReport();
+        month = bangkokDay().slice(0, 7);
+        loadMonth();
       }
     });
   </script>
