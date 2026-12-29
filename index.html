@@ -108,6 +108,7 @@
       <tbody id="historyRows"></tbody>
     </table>
     <button id="historyClose" class="big">ปิด</button>
+    <p><button id="removePerson">ลบพนักงานคนนี้</button></p>
   </dialog>
 
   <script src="https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js"></script>
@@ -116,7 +117,7 @@
     import { initializeApp } from 'https://www.gstatic.com/firebasejs/13.5.1/firebase-app.js';
     import { getAuth, signInWithEmailAndPassword, onAuthStateChanged, signOut }
       from 'https://www.gstatic.com/firebasejs/13.5.1/firebase-auth.js';
-    import { getFirestore, collection, doc, addDoc, getDoc, getDocs, deleteDoc, onSnapshot, query, where, orderBy, serverTimestamp }
+    import { getFirestore, collection, doc, addDoc, getDoc, getDocs, deleteDoc, onSnapshot, writeBatch, query, where, orderBy, serverTimestamp }
       from 'https://www.gstatic.com/firebasejs/13.5.1/firebase-firestore.js';
 
     const app = initializeApp({
@@ -152,6 +153,7 @@
     const EARLY_BEFORE = '18:30';
     let dayLogs = [];
     let people = [];
+    let peopleLoaded = false;
     let ready = false;
     let cameraRun = 0;
     let models = null;
@@ -279,13 +281,37 @@
       });
     };
 
+    // รายชื่อหลักคือหน้าที่ลงทะเบียน ลบชื่อออกแล้วตารางทุกตารางจะไม่แสดงคนนั้น (ข้อมูลสแกนเดิมยังอยู่ใน Firestore)
+    const staffNames = () => [...new Set(people.map(p => p.name))].sort((a, b) => a.localeCompare(b, 'th'));
+
+    // เตือน 2 ครั้งก่อนลบคนออกจากรายชื่อ
+    function confirmRemove(name) {
+      return confirm(`ลบ ${name} ออกจากรายชื่อพนักงาน?\n\nชื่อนี้จะหายจากทุกตารางและ Excel และจะสแกนหน้าเข้างานไม่ได้`)
+        && confirm(`เตือนอีกครั้ง: ยืนยันลบ ${name} ใช่ไหม?\n\nประวัติเก่าจะถูกซ่อนไว้ ไม่ได้ลบ ถ้าจะใช้งานอีกให้ลงทะเบียนหน้าใหม่ด้วยชื่อเดิม`);
+    }
+
+    async function removePerson(name) {
+      if (!confirmRemove(name)) return;
+      try {
+        const batch = writeBatch(db);
+        for (const p of people.filter(p => p.name === name)) batch.delete(doc(db, 'faces', p.id));
+        await batch.commit();
+        $('history').close();
+        $('message').textContent = `ลบ ${name} แล้ว`;
+      } catch (err) {
+        $('historyInfo').textContent = 'ลบไม่สำเร็จ: ' + err.message;
+      }
+    }
+    $('removePerson').onclick = () => removePerson($('historyName').textContent);
+
     function row(cells, path) {
       const tr = document.createElement('tr');
       for (const text of cells) tr.insertCell().textContent = text;
       const button = document.createElement('button');
       button.textContent = 'ลบ';
       button.onclick = async () => {
-        if (!confirm(`ลบรายการของ ${path.name}?`)) return;
+        const isLastFace = path.collection === 'faces' && people.filter(p => p.name === path.name).length === 1;
+        if (isLastFace ? !confirmRemove(path.name) : !confirm(`ลบรายการของ ${path.name}?`)) return;
         try { await deleteDoc(doc(db, path.collection, path.id)); }
         catch (err) { $('message').textContent = 'ลบไม่สำเร็จ: ' + err.message; }
       };
@@ -297,8 +323,7 @@
 
     // หนึ่งแถวต่อหนึ่งคน: เข้าครั้งแรกและออกครั้งสุดท้ายของวัน
     function renderSummary() {
-      const names = [...new Set([...people.map(p => p.name), ...dayLogs.map(x => x.name)])]
-        .sort((a, b) => a.localeCompare(b, 'th'));
+      const names = staffNames();
       const count = Math.max(STAFF_COUNT, names.length);
       const rows = [];
       for (let i = 0; i < count; i++) {
@@ -429,16 +454,15 @@
       for (const text of totals) cell(dates, text, '', 'th');
       for (const text of totals) cell(weekdays, 'วัน', '', 'th');
 
-      const byPerson = new Map();
-      for (const p of people) byPerson.set(p.name, new Map());
+      const names = staffNames();
+      const byPerson = new Map(names.map(name => [name, new Map()]));
       for (const x of monthLogs) {
-        if (!byPerson.has(x.name)) byPerson.set(x.name, new Map());
         const byDay = byPerson.get(x.name);
+        if (!byDay) continue;
         const day = dayOf(x.time);
         if (!byDay.has(day)) byDay.set(day, []);
         byDay.get(day).push(x);
       }
-      const names = [...byPerson.keys()].sort((a, b) => a.localeCompare(b, 'th'));
 
       const bodies = names.map((name, i) => {
         const body = document.createElement('tbody');
@@ -531,12 +555,15 @@
           return { ...x, id: d.id, time: x.time.toDate() };
         });
         renderSummary();
-        $('rows').replaceChildren(...dayLogs.map(x => {
-          return row(
-            [timeFormat.format(x.time), x.name, x.type === 'in' ? 'เข้างาน' : 'ออกงาน', BRANCHES[x.device] ?? '?'],
-            { collection: 'logs', id: x.id, name: x.name });
-        }));
+        renderRows();
       }, showError);
+    }
+
+    function renderRows() {
+      const names = new Set(staffNames());
+      $('rows').replaceChildren(...dayLogs.filter(x => names.has(x.name)).map(x => row(
+        [timeFormat.format(x.time), x.name, x.type === 'in' ? 'เข้างาน' : 'ออกงาน', BRANCHES[x.device] ?? '?'],
+        { collection: 'logs', id: x.id, name: x.name })));
     }
 
     $('day').onchange = loadReport;
@@ -618,6 +645,7 @@
       const to = $('to').value;
       if (!from || !to || to < from) { $('message').textContent = 'เลือกวันเริ่มและวันสิ้นสุดให้ถูกต้อง'; return; }
       if (to > addDays(from, ROUND_DAYS - 1)) { $('message').textContent = `เลือกได้ไม่เกิน ${ROUND_DAYS} วันต่อรอบ`; return; }
+      if (!peopleLoaded) { $('message').textContent = 'กำลังโหลดรายชื่อ ลองอีกครั้ง'; return; }
       const days = [];
       for (let day = from; day <= to; day = addDays(day, 1)) days.push(day);
       $('export').disabled = true;
@@ -628,9 +656,7 @@
           where('time', '<', new Date(`${addDays(to, 1)}T00:00:00+07:00`)),
           orderBy('time')));
         const logs = snap.docs.map(d => ({ ...d.data(), time: d.data().time.toDate() }));
-        const names = [...new Set([...people.map(p => p.name), ...logs.map(x => x.name)])]
-          .sort((a, b) => a.localeCompare(b, 'th'));
-        const data = await buildWorkbook(days, names, logs).xlsx.writeBuffer();
+        const data = await buildWorkbook(days, staffNames(), logs).xlsx.writeBuffer();
         const link = document.createElement('a');
         link.href = URL.createObjectURL(new Blob([data],
           { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
@@ -670,6 +696,7 @@
       $('history').close();
       stopCamera();
       people = [];
+      peopleLoaded = false;
       dayLogs = [];
       $('summary').replaceChildren();
       $('rows').replaceChildren();
@@ -686,8 +713,10 @@
       if (!isMain) startCamera();
       stopFaces = onSnapshot(collection(db, 'faces'), snap => {
         people = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+        peopleLoaded = true;
         if (isMain) {
           renderSummary();
+          renderRows();
           renderMonth();
           $('faceRows').replaceChildren(...people.map(p =>
             row([p.name, BRANCHES[p.device] ?? '?'], { collection: 'faces', id: p.id, name: p.name })));
