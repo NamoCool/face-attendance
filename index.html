@@ -4,6 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>สแกนหน้าเข้างาน</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<meta name="theme-color" content="#2e7d32">
+<meta name="apple-mobile-web-app-title" content="สแกนหน้า">
 <style>
   body { font-family: sans-serif; text-align: center; margin: 16px; }
   #wrap { position: relative; display: inline-block; max-width: 100%; }
@@ -14,6 +19,7 @@
   table { margin: 8px auto; border-collapse: collapse; }
   td, th { border: 1px solid #ccc; padding: 6px 10px; }
   .warn { color: #c00; font-weight: bold; }
+  #iosInstall { max-width: 420px; margin: 8px auto; padding: 10px; border: 1px solid #2e7d32; border-radius: 8px; background: #eaf7ea; }
   .name { margin: 0; border: 0; background: none; color: #06c; text-decoration: underline; cursor: pointer; }
   #gridBox { overflow: auto; max-height: 80vh; border: 1px solid #ccc; }
   #grid { margin: 0 auto; border-collapse: separate; border-spacing: 0; font-size: 14px; white-space: nowrap; }
@@ -35,6 +41,8 @@
 </head>
 <body>
   <h1>สแกนหน้าเข้างาน</h1>
+  <button id="install" hidden>ติดตั้งเป็นแอพ</button>
+  <p id="iosInstall" hidden>ติดตั้งเป็นแอพ: กดปุ่มแชร์ แล้วเลือก <b>เพิ่มไปยังหน้าจอโฮม</b></p>
 
   <form id="login">
     <input id="user" placeholder="ชื่อบัญชี" autocapitalize="none" autocomplete="username" required><br>
@@ -76,6 +84,7 @@
       <div>ตั้งแต่ <input type="date" id="from"></div>
       <div>ถึง <input type="date" id="to"></div>
       <button id="export" class="big">ดาวน์โหลด Excel</button>
+      <button id="saveFile" class="big" hidden>บันทึกหรือส่งไฟล์</button>
       <h2>รายงานรายวัน</h2>
       <p>กดที่ชื่อเพื่อดูประวัติว่าไปเข้างานที่สาขาไหน วันไหน</p>
       <input type="date" id="day">
@@ -139,6 +148,26 @@
     };
 
     const $ = id => document.getElementById(id);
+
+    // ติดตั้งเป็นแอพ: Android และคอมมีปุ่มให้กด ส่วน iPhone ต้องเพิ่มเองจากปุ่มแชร์
+    const isApp = matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+    const isIOS = /iPhone|iPad|iPod/.test(navigator.userAgent)
+      || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    navigator.serviceWorker?.register('sw.js').catch(err => console.warn('service worker', err));
+    $('iosInstall').hidden = !isIOS || isApp;
+    let installPrompt = null;
+    addEventListener('beforeinstallprompt', e => {
+      e.preventDefault();
+      installPrompt = e;
+      $('install').hidden = false;
+    });
+    addEventListener('appinstalled', () => { $('install').hidden = true; });
+    $('install').onclick = () => {
+      $('install').hidden = true;
+      installPrompt?.prompt();
+      installPrompt = null;
+    };
+
     const video = $('video');
     const canvas = $('overlay');
     const MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
@@ -231,6 +260,20 @@
         if (run === cameraRun) $('status').textContent = 'เปิดไม่สำเร็จ: ' + err.message;
       }
     }
+
+    // มือถืออาจหยุดกล้องตอนสลับไปแอพอื่น กลับมาแล้วภาพค้าง ให้เปิดกล้องใหม่
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden || !ready) return;
+      const run = cameraRun;
+      setTimeout(() => {
+        if (document.hidden || busy || run !== cameraRun) return;
+        const track = video.srcObject?.getVideoTracks()[0];
+        if (track?.readyState === 'live' && !track.muted) { video.play().catch(() => {}); return; }
+        stopCamera();
+        setButtons();
+        startCamera();
+      }, 1000);
+    });
 
     // ใช้กล้องถ่ายหนึ่งครั้ง ต้องมีหน้าเดียว แล้วทำงานต่อ
     async function withOneFace(work) {
@@ -679,6 +722,7 @@
       const days = [];
       for (let day = from; day <= to; day = addDays(day, 1)) days.push(day);
       $('export').disabled = true;
+      $('saveFile').hidden = true;
       $('message').textContent = 'กำลังสร้างไฟล์...';
       try {
         const snap = await getDocs(query(collection(db, 'logs'),
@@ -687,10 +731,20 @@
           orderBy('time')));
         const logs = snap.docs.map(d => ({ ...d.data(), time: d.data().time.toDate() }));
         const data = await buildWorkbook(days, staffNames(), logs).xlsx.writeBuffer();
+        const file = new File([data], `attendance_${from}_to_${to}.xlsx`,
+          { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+        // แอพบน iPhone ไม่มีแถบดาวน์โหลด ใช้หน้าแชร์แทน และต้องให้กดอีกครั้งเพราะ iOS เปิดหน้าแชร์ได้เฉพาะตอนกดปุ่ม
+        if (isIOS && isApp && navigator.canShare?.({ files: [file] })) {
+          $('saveFile').hidden = false;
+          $('saveFile').onclick = () => navigator.share({ files: [file] }).catch(err => {
+            if (err.name !== 'AbortError') $('message').textContent = 'บันทึกไฟล์ไม่สำเร็จ: ' + err.message;
+          });
+          $('message').textContent = 'ไฟล์พร้อมแล้ว กด "บันทึกหรือส่งไฟล์"';
+          return;
+        }
         const link = document.createElement('a');
-        link.href = URL.createObjectURL(new Blob([data],
-          { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
-        link.download = `attendance_${from}_to_${to}.xlsx`;
+        link.href = URL.createObjectURL(file);
+        link.download = file.name;
         document.body.append(link);
         link.click();
         link.remove();
@@ -732,6 +786,8 @@
       $('rows').replaceChildren();
       $('faceRows').replaceChildren();
       $('message').textContent = '';
+      $('saveFile').hidden = true;
+      $('saveFile').onclick = null;
       $('login').hidden = !!user;
       $('app').hidden = !user;
       setButtons();
